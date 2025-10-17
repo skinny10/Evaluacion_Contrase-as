@@ -1,0 +1,30 @@
+openapi: 3.0.0
+info:
+  title: Password Evaluator API
+  version: 1.0.0
+  description: "API para evaluar la entropía y calidad de contraseñas. No almacena contraseñas."
+paths:
+  /api/v1/password/evaluate:
+    post:
+      summary: Evalúa la entropía y fuerza de una contraseña
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                password:
+                  type: string
+                  example: "HolaMundo123!"
+      responses:
+        '200':
+          description: Evaluación completada
+          content:
+            application/json:
+              schema:
+                type: object
+        '400':
+          description: Error en la petición
+components:
+  securitySchemes: {}
