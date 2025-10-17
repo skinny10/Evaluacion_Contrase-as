@@ -1,4 +1,3 @@
-# app.py
 from flask import Flask, request, jsonify, send_from_directory
 import math
 import os
@@ -8,209 +7,193 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_swagger_ui import get_swaggerui_blueprint
 from flask_cors import CORS
+import difflib
 
-# ---------- Config ----------
-ATTEMPTS_PER_SECOND = 1e11
-MAX_PASSWORD_LENGTH = 1024
-MIN_PASSWORD_LENGTH = 4
-COMMON_PASS_PATH = os.environ.get("COMMON_PASS_PATH", "1millionPasswords.csv")
-RATE_LIMIT = "10 per minute"  # 10 requests por minuto por IP
+
+LONGITUD_MAXIMA = 1024
+LONGITUD_MINIMA = 4
+RUTA_CONTRASEÑAS_COMUNES = os.environ.get("COMMON_PASS_PATH", "1millionPasswords.csv")
+LIMITE_PETICIONES = "10 per minute"
+UMBRAL_SIMILITUD = 0.70 
 
 app = Flask(__name__)
 CORS(app)
 
-# --- Inicialización correcta de Flask-Limiter ---
 limiter = Limiter(
     key_func=get_remote_address,
-    app=app,                   # Se pasa aquí directamente
-    default_limits=[RATE_LIMIT]
+    app=app,
+    default_limits=[LIMITE_PETICIONES]
 )
 
-# ---------------- Swagger UI ----------------
 SWAGGER_URL = '/docs'
-API_URL = '/openapi.yaml'  # ruta donde serviremos el archivo
+API_URL = '/openapi.yaml'
 swaggerui_blueprint = get_swaggerui_blueprint(
     SWAGGER_URL,
     API_URL,
-    config={'app_name': "Password Evaluator API"}
+    config={'app_name': "Evaluador de Contraseñas API"}
 )
 app.register_blueprint(swaggerui_blueprint, url_prefix=SWAGGER_URL)
 
 
-# Serve openapi.yaml from root
 @app.route("/openapi.yaml")
 def openapi_yaml():
     return send_from_directory(directory='.', filename='openapi.yaml')
 
 
-# ---------- Cargar diccionario ----------
 @lru_cache(maxsize=1)
-def load_common_passwords(path=COMMON_PASS_PATH):
-    s = set()
-    p = pathlib.Path(path)
+def cargar_contraseñas_comunes(ruta=RUTA_CONTRASEÑAS_COMUNES):
+    contraseñas = set()
+    p = pathlib.Path(ruta)
     if not p.exists():
-        print(f"[ADVERTENCIA] No se encontró el archivo de contraseñas comunes en: {path}")
-        return s
+        print(f"[ADVERTENCIA] No se encontró el archivo de contraseñas comunes en: {ruta}")
+        return contraseñas
+
     with p.open("r", encoding="utf-8", errors="ignore") as f:
-        for line in f:
-            parts = line.strip().split(",")
-            if len(parts) >= 2:
-                candidate = parts[1].strip()
-            else:
-                candidate = parts[0].strip()
-            if candidate:
-                s.add(candidate.lower())
-    print(f"[INFO] Se cargaron {len(s)} contraseñas comunes desde {path}")
-    return s
+        for linea in f:
+            partes = linea.strip().split(",")
+            candidata = partes[1].strip() if len(partes) >= 2 else partes[0].strip()
+            if candidata:
+                contraseñas.add(candidata.lower())
 
-COMMON_PASSWORDS = load_common_passwords()
+    print(f"[INFO] Se cargaron {len(contraseñas)} contraseñas comunes desde {ruta}")
+    return contraseñas
 
 
-# ---------- Utilidades ----------
-def calculate_L(password: str) -> int:
-    return len(password)
+CONTRASEÑAS_COMUNES = cargar_contraseñas_comunes()
 
-def calculate_N(password: str) -> int:
-    has_lower = any(c.islower() for c in password)
-    has_upper = any(c.isupper() for c in password)
-    has_digit = any(c.isdigit() for c in password)
-    has_symbol = any((not c.isalnum()) for c in password)
+
+def calcular_longitud(contraseña: str) -> int:
+    return len(contraseña)
+
+
+def calcular_N(contraseña: str) -> int:
+    tiene_minus = any(c.islower() for c in contraseña)
+    tiene_mayus = any(c.isupper() for c in contraseña)
+    tiene_digitos = any(c.isdigit() for c in contraseña)
+    tiene_simbolos = any((not c.isalnum()) for c in contraseña)
+
     N = 0
-    if has_lower:
+    if tiene_minus:
         N += 26
-    if has_upper:
+    if tiene_mayus:
         N += 26
-    if has_digit:
+    if tiene_digitos:
         N += 10
-    if has_symbol:
+    if tiene_simbolos:
         N += 32
     return N if N > 0 else 1
 
-def calculate_entropy(password: str) -> float:
-    L = calculate_L(password)
-    N = calculate_N(password)
+
+def calcular_entropia(contraseña: str) -> float:
+    L = calcular_longitud(contraseña)
+    N = calcular_N(contraseña)
     if N <= 1 or L == 0:
         return 0.0
     return L * math.log2(N)
 
-def seconds_to_human(seconds: float) -> str:
-    if seconds < 1:
-        return f"{seconds:.3f} seconds"
-    minute = 60
-    hour = 3600
-    day = 86400
-    year = 365 * day
-    if seconds < minute:
-        return f"{seconds:.2f} seconds"
-    if seconds < hour:
-        return f"{seconds/60:.2f} minutes"
-    if seconds < day:
-        return f"{seconds/hour:.2f} hours"
-    if seconds < year:
-        return f"{seconds/day:.2f} days"
-    return f"{seconds/year:.2f} years"
 
-def estimate_crack_time_seconds(entropy_bits: float, attempts_per_second: float = ATTEMPTS_PER_SECOND) -> float:
-    try:
-        combinations = 2 ** entropy_bits
-    except OverflowError:
-        log10_seconds = entropy_bits * math.log10(2) - math.log10(attempts_per_second)
-        seconds = 10 ** log10_seconds
-        return seconds
-    return combinations / attempts_per_second
+def verificar_diccionario(contraseña: str, conjunto_comun: set, umbral_similitud: float = UMBRAL_SIMILITUD):
+    pwd = contraseña.lower()
 
-def dictionary_penalty(password: str, common_set: set) -> (bool, int, str):
-    pwd_lower = password.lower()
-    if pwd_lower in common_set:
-        return True, 40, "exact_match_in_common_list"
-    substrings = ["password", "1234", "123456", "qwerty", "admin", "letmein", "welcome"]
-    for s in substrings:
-        if s in pwd_lower:
-            return True, 15, f"contains_common_substring:{s}"
-    return False, 0, ""
+    if pwd in conjunto_comun:
+        return True, 40, "Coincide con una contraseña del diccionario.", pwd, 1.0
+
+    for comun in conjunto_comun:
+        if len(comun) >= 4 and comun in pwd:
+            return True, 20, f"Contiene parcialmente una contraseña común (subcadena): '{comun}'.", comun, 1.0
+
+    mejor_coincidencia = None
+    mejor_ratio = 0.0
+    for comun in conjunto_comun:
+        if len(comun) < 3:
+            continue
+        if abs(len(comun) - len(pwd)) > max(3, len(comun) // 2):
+            continue
+        ratio = difflib.SequenceMatcher(None, pwd, comun).ratio()
+        if ratio > mejor_ratio:
+            mejor_ratio = ratio
+            mejor_coincidencia = comun
+            if mejor_ratio == 1.0:
+                break
+
+    if mejor_ratio >= umbral_similitud and mejor_coincidencia:
+        return True, 20, f"Contraseña similar a una del diccionario: '{mejor_coincidencia}'.", mejor_coincidencia, round(mejor_ratio, 3)
+
+    return False, 0, "", "", 0.0
 
 
-def check_password_strength(password: str, entropy: float, common_set: set = COMMON_PASSWORDS):
-    if entropy < 60:
-        base_category = "Débil/Aceptable"
-    elif entropy < 80:
-        base_category = "Fuerte"
+def evaluar_contraseña(contraseña: str, entropia: float, conjunto_comun: set = CONTRASEÑAS_COMUNES):
+    if entropia < 60:
+        categoria_base = "Débil / Aceptable"
+    elif entropia < 80:
+        categoria_base = "Fuerte"
     else:
-        base_category = "Muy Fuerte"
+        categoria_base = "Muy Fuerte"
 
-    found, penalty_bits, reason = dictionary_penalty(password, common_set)
-    entropy_after = max(0.0, entropy - penalty_bits)
+    encontrada, penalizacion, razon, palabra_coincidente, similitud = verificar_diccionario(contraseña, conjunto_comun)
+    entropia_final = max(0.0, entropia - penalizacion)
 
-    if found and penalty_bits >= 40:
-        category = "Muy Predecible (Débil)"
+    if encontrada and penalizacion >= 40:
+        categoria = "Muy Predecible (Débil)"
     else:
-        if entropy_after < 60:
-            category = "Débil/Aceptable"
-        elif entropy_after < 80:
-            category = "Fuerte"
+        if entropia_final < 60:
+            categoria = "Débil / Aceptable"
+        elif entropia_final < 80:
+            categoria = "Fuerte"
         else:
-            category = "Muy Fuerte"
-
-    t_seconds_before = estimate_crack_time_seconds(entropy)
-    t_seconds_after = estimate_crack_time_seconds(entropy_after)
+            categoria = "Muy Fuerte"
 
     return {
-        "base_category": base_category,
-        "category_after_dictionary_check": category,
-        "entropy_bits_before": round(entropy, 3),
-        "entropy_bits_after": round(entropy_after, 3),
-        "dictionary_flag": found,
-        "dictionary_reason": reason,
-        "penalty_bits": penalty_bits,
-        "crack_time_before_seconds": t_seconds_before,
-        "crack_time_before_human": seconds_to_human(t_seconds_before),
-        "crack_time_after_seconds": t_seconds_after,
-        "crack_time_after_human": seconds_to_human(t_seconds_after),
-        "attempts_per_second": ATTEMPTS_PER_SECOND
+        "categoría_inicial": categoria_base,
+        "categoría_final": categoria,
+        "entropía_inicial": round(entropia, 3),
+        "entropía_final": round(entropia_final, 3),
+        "en_diccionario": encontrada,
+        "razón_diccionario": razon,
+        "palabra_coincidente": palabra_coincidente,
+        "similitud_diccionario": similitud,
+        "penalización_bits": penalizacion
     }
 
 
-# ---------- Endpoint principal ----------
 @app.route("/api/v1/password/evaluate", methods=["POST"])
-@limiter.limit(RATE_LIMIT)
-def evaluate_password():
-    data = request.get_json(silent=True)
-    if not data or "password" not in data:
-        return jsonify({"error": "Campo 'password' requerido en JSON."}), 400
+@limiter.limit(LIMITE_PETICIONES)
+def evaluar():
+    datos = request.get_json(silent=True)
+    if not datos or "contraseña" not in datos:
+        return jsonify({"error": "Campo 'contraseña' requerido en JSON."}), 400
 
-    password = data.get("password")
-    if not isinstance(password, str):
-        return jsonify({"error": "El campo 'password' debe ser una cadena."}), 400
-    if len(password) == 0:
-        return jsonify({"error": "La contraseña no puede ser vacía."}), 400
-    if len(password) < MIN_PASSWORD_LENGTH:
-        return jsonify({"error": f"La contraseña debe tener al menos {MIN_PASSWORD_LENGTH} caracteres."}), 400
-    if len(password) > MAX_PASSWORD_LENGTH:
-        return jsonify({"error": f"Longitud máxima permitida: {MAX_PASSWORD_LENGTH}."}), 400
+    contraseña = datos.get("contraseña")
+    if not isinstance(contraseña, str):
+        return jsonify({"error": "El campo 'contraseña' debe ser una cadena."}), 400
+    if len(contraseña) == 0:
+        return jsonify({"error": "La contraseña no puede estar vacía."}), 400
+    if len(contraseña) < LONGITUD_MINIMA:
+        return jsonify({"error": f"La contraseña debe tener al menos {LONGITUD_MINIMA} caracteres."}), 400
+    if len(contraseña) > LONGITUD_MAXIMA:
+        return jsonify({"error": f"Longitud máxima permitida: {LONGITUD_MAXIMA}."}), 400
 
-    entropy = calculate_entropy(password)
-    evaluation = check_password_strength(password, entropy, COMMON_PASSWORDS)
+    entropia = calcular_entropia(contraseña)
+    evaluacion = evaluar_contraseña(contraseña, entropia, CONTRASEÑAS_COMUNES)
 
-    response = {
-        "entropy_bits_before": evaluation["entropy_bits_before"],
-        "entropy_bits_after": evaluation["entropy_bits_after"],
-        "category_before": evaluation["base_category"],
-        "category_after": evaluation["category_after_dictionary_check"],
-        "dictionary_flag": evaluation["dictionary_flag"],
-        "dictionary_reason": evaluation["dictionary_reason"],
-        "penalty_bits": evaluation["penalty_bits"],
-        "crack_time_before_human": evaluation["crack_time_before_human"],
-        "crack_time_after_human": evaluation["crack_time_after_human"],
-        "attempts_per_second": evaluation["attempts_per_second"],
-        "notes": "No se registra ni almacena la contraseña."
+    respuesta = {
+        "entropía_inicial": evaluacion["entropía_inicial"],
+        "entropía_final": evaluacion["entropía_final"],
+        "categoría_inicial": evaluacion["categoría_inicial"],
+        "categoría_final": evaluacion["categoría_final"],
+        "en_diccionario": evaluacion["en_diccionario"],
+        "razón_diccionario": evaluacion["razón_diccionario"],
+        "palabra_coincidente": evaluacion["palabra_coincidente"],
+        "similitud_diccionario": evaluacion["similitud_diccionario"],
+        "penalización_bits": evaluacion["penalización_bits"],
+        "nota": "No se almacena ni registra la contraseña ingresada."
     }
-    return jsonify(response), 200
+    return jsonify(respuesta), 200
 
 
-# ---------- Errores ----------
 @app.errorhandler(429)
-def ratelimit_handler(e):
-    return jsonify({"error": "Límite de tasa excedido. Intenta más tarde."}), 429
+def manejar_limite(e):
+    return jsonify({"error": "Límite de solicitudes excedido. Intenta más tarde."}), 429
 
 
 if __name__ == "__main__":
